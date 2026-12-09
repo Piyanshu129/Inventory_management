@@ -27,7 +27,7 @@ _model: SentenceTransformer | None = None
 def _get_client() -> chromadb.ClientAPI:
     global _client
     if _client is None:
-      if settings.chroma_host:
+        if settings.chroma_host:
             # Running inside Docker — connect to the standalone ChromaDB service
             logger.info(
                 "Connecting to ChromaDB HTTP server at %s:%s",
@@ -50,12 +50,16 @@ def _get_client() -> chromadb.ClientAPI:
     return _client
 
 
-def _get_model() -> SentenceTransformer:
+def get_model() -> SentenceTransformer:
+    """Load the embedding model once and reuse it (indexing and search share it)."""
     global _model
     if _model is None:
         logger.info("Loading embedding model: %s", settings.embedding_model)
         _model = SentenceTransformer(settings.embedding_model)
     return _model
+
+
+_get_model = get_model  # backward-compatible alias
 
 
 def get_collection() -> chromadb.Collection:
@@ -78,7 +82,7 @@ def build_index(products: list[dict]) -> None:
         logger.warning("No products provided to build_index — skipping.")
         return
 
-    model = _get_model()
+    model = get_model()
     collection = get_collection()
 
     ids = [p["product_id"] for p in products]
