@@ -5,7 +5,10 @@ data/inventory.json
 data/nl_to_sql_dataset.jsonl
 data/tool_calling_dataset.jsonl
 data/semantic_dataset.jsonl
-finetune/
+# fine-tuning outputs (the scripts and notebook in finetune/ are tracked)
+finetune/checkpoints/
+finetune/*.jsonl
+finetune/**/__pycache__/
 llama_board/
 llamaboard_cache/
 __pycache__/

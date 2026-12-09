@@ -21,6 +21,19 @@ logger = logging.getLogger(__name__)
 _client = None
 
 
+class LLMError(RuntimeError):
+    """The LLM endpoint was reachable but rejected the request (bad key, unknown model, rate limit...)."""
+
+
+class OfflineResponse(str):
+    """A reply produced by the offline stub, not by a real model."""
+
+
+def is_offline(text: str) -> bool:
+    """True if `text` came from the offline stub (no LLM server reachable)."""
+    return isinstance(text, OfflineResponse)
+
+
 def _get_client():
     global _client
     if _client is None:
@@ -51,8 +64,13 @@ def chat_completion(
     """
     Call the LLM and return the response text.
 
-    Falls back to offline stub on connection errors.
+    - No server reachable (connection error / timeout): returns an OfflineResponse from the stub,
+      so the agent still works without an LLM.
+    - Server reachable but the request fails (401, 404, 429, ...): raises LLMError, so a bad key or
+      model name is reported instead of being hidden behind stub answers.
     """
+    import openai
+
     temp = temperature if temperature is not None else settings.llm_temperature
     tokens = max_tokens or settings.llm_max_tokens
 
@@ -69,12 +87,22 @@ def chat_completion(
         client = _get_client()
         response = client.chat.completions.create(**kwargs)
         return response.choices[0].message.content or ""
-    except Exception as exc:
-        logger.warning("LLM call failed (%s). Using offline stub.", exc)
+    except (openai.APIConnectionError, openai.APITimeoutError) as exc:
+        logger.warning("LLM server not reachable (%s). Using offline stub.", exc)
         return _offline_stub(messages)
+    except openai.APIStatusError as exc:
+        logger.error("LLM request failed with HTTP %s: %s", exc.status_code, exc.message)
+        raise LLMError(f"LLM request failed (HTTP {exc.status_code}): {exc.message}") from exc
+    except openai.OpenAIError as exc:
+        logger.error("LLM request failed: %s", exc)
+        raise LLMError(f"LLM request failed: {exc}") from exc
 
 
-def _offline_stub(messages: list[dict]) -> str:
+def _offline_stub(messages: list[dict]) -> OfflineResponse:
+    return OfflineResponse(_stub_reply(messages))
+
+
+def _stub_reply(messages: list[dict]) -> str:
     """
     Very basic offline fallback. Handles the most common agent prompts
     so the system can function without a live LLM for testing.
