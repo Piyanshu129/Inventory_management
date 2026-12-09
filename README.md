@@ -53,7 +53,7 @@ inventory/
 │   └── generate_semantic_dataset.py     # 150 semantic search pairs
 │
 ├── finetune/
-│   ├── collab_finetune.ipynb              # QLoRA fine-tuning script (TRL + PEFT)
+│   ├── colab_finetune.ipynb        # QLoRA fine-tuning notebook (LLaMA-Factory, Colab)
 │   ├── export_text_to_sql.py       # Export NL→SQL in Alpaca / ChatML format
 │   ├── export_tool_calling.py      # Export tool-calling dataset (ChatML)
 │   └── export_domain_adaptation.py # Contrastive pairs for domain adaptation
@@ -187,24 +187,52 @@ uv run uvicorn main:app --reload --port 8000
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/health` | Health check |
-| `POST` | `/chat` | Chat with the agent |
+| `POST` | `/chat` | Chat with the agent (one memory per `session_id`) |
+| `DELETE` | `/sessions/{session_id}` | Forget a conversation |
 | `POST` | `/tool` | Direct tool call (bypass agent) |
 | `GET` | `/tools` | List all available tools |
 | `GET` | `/report/{type}` | Quick report (`low_stock` / `full_inventory`) |
+
+**Authentication:** set `API_KEY` in `.env` and send it as an `X-API-Key` header. Every endpoint except
+`/health` then requires it. Without `API_KEY` the API is open (fine for local use, not for a shared server),
+and the server logs a warning at startup.
 
 ### Chat Example
 
 ```bash
 curl -X POST http://localhost:8000/chat \
   -H "Content-Type: application/json" \
-  -d '{"message": "Which items are low in stock?"}'
+  -H "X-API-Key: $API_KEY" \
+  -d '{"message": "Which items are low in stock?", "session_id": "alice"}'
 ```
+
+Each `session_id` has its own conversation memory, so follow-ups like "is it below reorder level?" only
+see that user's history.
+
+### Stock updates need confirmation
+
+When the agent decides to change stock, it first asks, and nothing is written until you confirm in the
+same session:
+
+```bash
+curl -X POST http://localhost:8000/chat -H "Content-Type: application/json" -H "X-API-Key: $API_KEY" \
+  -d '{"message": "Update stock for P0001 to 150 units", "session_id": "alice"}'
+# → "Please confirm: set Hydraulic Pump (P0001) from 5 to 150 units? Reply yes to apply or no to cancel."
+#   The response also includes "pending_update": {...}
+
+curl -X POST http://localhost:8000/chat -H "Content-Type: application/json" -H "X-API-Key: $API_KEY" \
+  -d '{"message": "yes", "session_id": "alice"}'
+```
+
+Any other message cancels the pending change. Set `REQUIRE_UPDATE_CONFIRMATION=false` to turn this off.
+The `/tool` endpoint is a direct call and applies changes immediately (protect it with `API_KEY`).
 
 ### Direct Tool Call
 
 ```bash
 curl -X POST http://localhost:8000/tool \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: $API_KEY" \
   -d '{"tool": "check_stock", "input": {"product_id": "P0001"}}'
 ```
 
@@ -276,6 +304,7 @@ All settings are in `.env` (loaded by `config.py` via Pydantic Settings):
 | `LLM_API_KEY` | `none` | API key |
 | `LLM_TEMPERATURE` | `0.0` | Generation temperature |
 | `LLM_MAX_TOKENS` | `1024` | Max tokens per response |
+| `LOCAL_SQL_MODEL_PATH` | `finetune/checkpoints/text_to_sql/checkpoint-100` | LoRA checkpoint for local SQL generation |
 | `EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | SentenceTransformer model for ChromaDB |
 | `CHROMA_PATH` | `data/chroma_db` | ChromaDB persistence directory |
 | `CHROMA_COLLECTION` | `products` | ChromaDB collection name |
@@ -283,6 +312,23 @@ All settings are in `.env` (loaded by `config.py` via Pydantic Settings):
 | `MEMORY_WINDOW` | `10` | Conversation turns to keep in context |
 | `RAG_TOP_K` | `5` | Top-k results for semantic search |
 | `NUM_PRODUCTS` | `200` | Synthetic products to generate |
+| `API_KEY` | (empty) | If set, required as `X-API-Key` on all endpoints except `/health` |
+| `REQUIRE_UPDATE_CONFIRMATION` | `true` | Agent asks yes/no before changing stock |
+| `MAX_SQL_ROWS` | `200` | Max rows returned by a generated SQL query |
+| `MAX_SESSIONS` | `100` | Chat sessions kept in memory (least recently used are dropped) |
+
+---
+
+## 🐳 Docker
+
+```bash
+cp .env.example .env      # set LLM_API_KEY and API_KEY
+docker compose up --build
+```
+
+This starts ChromaDB (`chromadb/chroma:1.5.5`, data in the `chroma_data` volume) and the API on port 8000.
+On the first start the API container waits for ChromaDB, then runs `--setup` to create the SQLite database
+and the vector index. To rebuild the data later: `docker compose run --rm api python main.py --setup`.
 
 ---
 
@@ -354,19 +400,14 @@ uv run python finetune/export_domain_adaptation.py
 
 ### Training with QLoRA
 
-```bash
-# Activate your conda/venv with PyTorch+CUDA
-conda activate inventory-finetune
+Open `finetune/colab_finetune.ipynb` in Google Colab (GPU runtime) and run it with the exported datasets.
+`finetune/explaination_artifacts.txt` describes the setup and hyper-parameters; `training_loss.png` shows the curve.
 
-# Run QLoRA fine-tuning on Qwen2.5-7B-Instruct
-python finetune/hf_finetune.py
-```
-
-Training configuration (inside `hf_finetune.py`):
+Training configuration:
 - Base model: `Qwen/Qwen2.5-7B-Instruct`
-- Method: QLoRA (4-bit quantized LoRA via PEFT + TRL)
-- Dataset: `finetune/text_to_sql_alpaca.jsonl`
-- Output: `finetune/checkpoints/text_to_sql/`
+- Method: QLoRA (4-bit LoRA) with LLaMA-Factory
+- Datasets: `text_to_sql_alpaca.jsonl` (Alpaca format), `tool_calling_chatml.jsonl` (ShareGPT format)
+- Output: a LoRA checkpoint; copy it to `finetune/checkpoints/text_to_sql/` or set `LOCAL_SQL_MODEL_PATH`
 
 ### Using Your Checkpoint
 

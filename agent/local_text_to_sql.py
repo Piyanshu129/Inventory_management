@@ -6,27 +6,24 @@ It replaces the OpenRouter API call for SQL generation, so that:
   - The fine-tuned Qwen 2.5-7B model handles NL → SQL (fast, local, free)
   - OpenRouter Qwen 72B still handles intent classification + answer synthesis
 
-Checkpoint path is read from LOCAL_SQL_MODEL env var, or falls back to the
-default: finetune/checkpoints/text_to_sql/checkpoint-100
+Checkpoint path comes from settings.local_sql_model_path (LOCAL_SQL_MODEL_PATH in .env, or the
+older LOCAL_SQL_MODEL), defaulting to finetune/checkpoints/text_to_sql/checkpoint-100
 """
 
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from config import settings
+
 logger = logging.getLogger(__name__)
 
 # ─── Configured paths ───────────────────────────────────────────────────────
-_REPO_ROOT = Path(__file__).parent.parent
-_DEFAULT_CHECKPOINT = str(
-    _REPO_ROOT / "finetune" / "checkpoints" / "text_to_sql" / "checkpoint-100"
-)
-CHECKPOINT_PATH = os.environ.get("LOCAL_SQL_MODEL", _DEFAULT_CHECKPOINT)
+CHECKPOINT_PATH = settings.local_sql_model_path
 BASE_MODEL = "Qwen/Qwen2.5-7B-Instruct"
 
 # ─── Singleton state ─────────────────────────────────────────────────────────

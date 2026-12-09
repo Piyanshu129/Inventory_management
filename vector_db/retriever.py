@@ -29,13 +29,12 @@ def semantic_search(query: str, top_k: int | None = None) -> list[dict]:
         List of dicts with keys: product_id, name, category, stock,
         reorder_level, price, description, similarity_score
     """
-    from sentence_transformers import SentenceTransformer
-    from vector_db.embedder import get_collection
+    from vector_db.embedder import get_collection, get_model
 
     k = top_k or settings.rag_top_k
 
-    # Lazy-load model (shared with embedder singleton)
-    model = SentenceTransformer(settings.embedding_model)
+    # Reuse the cached model instead of reloading it on every query
+    model = get_model()
     query_embedding = model.encode([query])[0].tolist()
 
     collection = get_collection()

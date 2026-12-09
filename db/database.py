@@ -1,6 +1,7 @@
 """Database connection and query helpers using SQLAlchemy."""
 
 import logging
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -67,3 +68,34 @@ def execute_write(sql: str, params: dict | None = None) -> int:
 
 def get_engine() -> Engine:
     return _engine
+
+
+# ── Read-only access (used for model-generated SQL) ───────────────────────────
+
+def _make_readonly_engine(db_path: str | Path) -> Engine:
+    """Engine whose connections are opened with SQLite's mode=ro: writes fail at the database level."""
+    uri = f"file:{Path(db_path).resolve()}?mode=ro"
+    return create_engine(
+        "sqlite://",
+        creator=lambda: sqlite3.connect(uri, uri=True, check_same_thread=False),
+    )
+
+
+_ro_engine: Engine | None = None
+
+
+def execute_readonly_query(sql: str, params: dict | None = None, fetch_limit: int | None = None) -> list[dict[str, Any]]:
+    """
+    Run a query on a read-only connection and return up to `fetch_limit` rows as dicts.
+    Even if a write statement slips past the keyword checks, SQLite rejects it.
+    """
+    global _ro_engine
+    if _ro_engine is None:
+        _ro_engine = _make_readonly_engine(settings.db_path)
+    with _ro_engine.connect() as conn:
+        result = conn.execute(text(sql), params or {})
+        if not result.returns_rows:
+            return []
+        cols = list(result.keys())
+        rows = result.fetchmany(fetch_limit) if fetch_limit else result.fetchall()
+        return [dict(zip(cols, row)) for row in rows]

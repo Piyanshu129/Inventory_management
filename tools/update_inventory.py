@@ -34,7 +34,7 @@ def update_inventory(product_id: str, quantity: int) -> dict:
 
     # Check product exists
     rows = _db.execute_query(
-        "SELECT product_id, name, stock, reorder_level FROM products WHERE product_id = :pid",
+        "SELECT product_id, name, category, stock, reorder_level, price FROM products WHERE product_id = :pid",
         {"pid": pid},
     )
     if not rows:
@@ -54,7 +54,7 @@ def update_inventory(product_id: str, quantity: int) -> dict:
     if rowcount == 0:
         return {"success": False, "error": "Update failed (no rows affected)."}
 
-    # Also update ChromaDB metadata if collection exists
+    # Also update ChromaDB metadata if collection exists (send the full record so no field is lost)
     try:
         from vector_db.embedder import get_collection
         col = get_collection()
