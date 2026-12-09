@@ -57,7 +57,7 @@ class InventoryAgent:
         # A stock change waiting for the user's "yes" / "no" (see require_update_confirmation)
         self._pending_update: dict | None = None
 
-    # ── Public API ─────────────────────────────────────────────────────────────────────────
+    # ── Public API ─────────────────────────────────────────────────────────────
 
     def chat(self, user_query: str) -> str:
         """
@@ -84,7 +84,7 @@ class InventoryAgent:
 
         context = self.memory.get_context_string(last_n=6)
 
-        # ── THINK ────────────────────────────────────────────────────────────────────
+        # ── THINK ──────────────────────────────────────────────────────────────
         intent_info = classify_intent(user_query, context)
         intent = intent_info["intent"]
         self._log("think", f"Intent classified: {intent}", intent_info)
@@ -95,11 +95,11 @@ class InventoryAgent:
             intent_info["product_id"] = resolved_pid
             self._log("think", f"Resolved product_id via coreference: {resolved_pid}")
 
-        # ── ACT ──────────────────────────────────────────────────────────────────────
+        # ── ACT ────────────────────────────────────────────────────────────────
         observation = self._act(intent, intent_info, user_query, context)
         self._log("observe", "Action complete", observation)
 
-        # ── RESPOND ──────────────────────────────────────────────────────────────────
+        # ── RESPOND ────────────────────────────────────────────────────────────
         answer = self._synthesize(user_query, intent, observation)
         self.memory.add_assistant(answer)
         self._log("respond", answer)
@@ -121,7 +121,7 @@ class InventoryAgent:
         self._step_log = []
         self._pending_update = None
 
-    # ── Internal: ACT ──────────────────────────────────────────────────────────────────
+    # ── Internal: ACT ──────────────────────────────────────────────────────────
 
     def _act(self, intent: str, intent_info: dict, query: str, context: str) -> dict:
         if intent == "check_stock":
@@ -246,7 +246,7 @@ class InventoryAgent:
         self._log("act", f"run_sql_query: {sql}", {"row_count": tool_result.get("row_count")})
         return {"type": "sql_query", "data": tool_result, "sql": sql}
 
-    # ── Internal: RESPOND ────────────────────────────────────────────────────────────────
+    # ── Internal: RESPOND ──────────────────────────────────────────────────────
 
     def _synthesize(self, query: str, intent: str, observation: dict) -> str:
         """Generate the final natural language answer from the observation."""
@@ -301,7 +301,7 @@ class InventoryAgent:
 
         return answer
 
-    # ── Internal: helpers ────────────────────────────────────────────────────────────────
+    # ── Internal: helpers ──────────────────────────────────────────────────────
 
     def _semantic_search(self, query: str) -> list[dict]:
         try:
