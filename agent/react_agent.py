@@ -23,6 +23,7 @@ from config import settings
 from agent.memory import ConversationMemory
 from agent.intent_classifier import classify_intent
 from agent.text_to_sql import text_to_sql, build_fallback_sql
+from agent.llm_client import LLMError, is_offline
 from tools.tool_registry import execute_tool, TOOL_SCHEMAS
 
 logger = logging.getLogger(__name__)
@@ -53,8 +54,10 @@ class InventoryAgent:
     def __init__(self):
         self.memory = ConversationMemory(system_prompt=SYSTEM_PROMPT)
         self._step_log: list[dict] = []
+        # A stock change waiting for the user's "yes" / "no" (see require_update_confirmation)
+        self._pending_update: dict | None = None
 
-    # ── Public API ─────────────────────────────────────────────────────────────
+    # ── Public API ─────────────────────────────────────────────────────────────────────────
 
     def chat(self, user_query: str) -> str:
         """
@@ -68,9 +71,20 @@ class InventoryAgent:
         """
         self._step_log = []
         self.memory.add_user(user_query)
+
+        # ── CONFIRM a pending stock change ─────────────────────────────────────
+        if self._pending_update is not None:
+            decision = _parse_confirmation(user_query)
+            if decision is not None:
+                return self._finish_pending_update(user_query, decision)
+            # Any other message abandons the pending change and is handled normally.
+            pending = self._pending_update
+            self._pending_update = None
+            self._log("think", f"Discarded unconfirmed update for {pending['product_id']}")
+
         context = self.memory.get_context_string(last_n=6)
 
-        # ── THINK ──────────────────────────────────────────────────────────────
+        # ── THINK ────────────────────────────────────────────────────────────────────
         intent_info = classify_intent(user_query, context)
         intent = intent_info["intent"]
         self._log("think", f"Intent classified: {intent}", intent_info)
@@ -81,16 +95,21 @@ class InventoryAgent:
             intent_info["product_id"] = resolved_pid
             self._log("think", f"Resolved product_id via coreference: {resolved_pid}")
 
-        # ── ACT ────────────────────────────────────────────────────────────────
+        # ── ACT ──────────────────────────────────────────────────────────────────────
         observation = self._act(intent, intent_info, user_query, context)
         self._log("observe", "Action complete", observation)
 
-        # ── RESPOND ────────────────────────────────────────────────────────────
+        # ── RESPOND ──────────────────────────────────────────────────────────────────
         answer = self._synthesize(user_query, intent, observation)
         self.memory.add_assistant(answer)
         self._log("respond", answer)
 
         return answer
+
+    @property
+    def pending_update(self) -> dict | None:
+        """The stock change awaiting confirmation, if any."""
+        return dict(self._pending_update) if self._pending_update else None
 
     def get_step_log(self) -> list[dict]:
         """Return the reasoning trace for the last query."""
@@ -100,8 +119,9 @@ class InventoryAgent:
         """Clear conversation memory."""
         self.memory.clear()
         self._step_log = []
+        self._pending_update = None
 
-    # ── Internal: ACT ──────────────────────────────────────────────────────────
+    # ── Internal: ACT ──────────────────────────────────────────────────────────────────
 
     def _act(self, intent: str, intent_info: dict, query: str, context: str) -> dict:
         if intent == "check_stock":
@@ -151,10 +171,44 @@ class InventoryAgent:
                 "data": "Could not extract product_id or quantity. Please specify both (e.g., 'Update P0001 to 150 units').",
             }
 
+        if settings.require_update_confirmation:
+            current = execute_tool("check_stock", {"product_id": pid})
+            if current.get("status") == "not_found" or "error" in current:
+                return {"type": "error", "data": current.get("message") or current.get("error")}
+            self._pending_update = {
+                "product_id": current["product_id"],
+                "name": current.get("name"),
+                "current_stock": current.get("stock"),
+                "new_stock": qty,
+            }
+            self._log("act", f"Awaiting confirmation: update_inventory({pid}, {qty})", self._pending_update)
+            return {"type": "confirm_update", "data": dict(self._pending_update)}
+
+        return self._apply_update(pid, qty)
+
+    def _apply_update(self, pid: str, qty: int) -> dict:
         tool_result = execute_tool("update_inventory", {"product_id": pid, "quantity": qty})
         self.memory.add_tool_result("update_inventory", json.dumps(tool_result))
         self._log("act", f"update_inventory({pid}, {qty})", tool_result)
         return {"type": "update_stock", "data": tool_result}
+
+    def _finish_pending_update(self, user_query: str, confirmed: bool) -> str:
+        pending = self._pending_update
+        self._pending_update = None
+        if confirmed:
+            self._log("think", f"User confirmed update for {pending['product_id']}")
+            observation = self._apply_update(pending["product_id"], pending["new_stock"])
+            self._log("observe", "Action complete", observation)
+            answer = self._synthesize(user_query, "update_stock", observation)
+        else:
+            self._log("think", f"User cancelled update for {pending['product_id']}")
+            answer = (
+                f"Okay, cancelled. **{pending['name']}** ({pending['product_id']}) stays at "
+                f"{pending['current_stock']} units."
+            )
+        self.memory.add_assistant(answer)
+        self._log("respond", answer)
+        return answer
 
     def _act_generate_report(self, intent_info: dict) -> dict:
         rtype = intent_info.get("report_type") or "low_stock"
@@ -192,7 +246,7 @@ class InventoryAgent:
         self._log("act", f"run_sql_query: {sql}", {"row_count": tool_result.get("row_count")})
         return {"type": "sql_query", "data": tool_result, "sql": sql}
 
-    # ── Internal: RESPOND ──────────────────────────────────────────────────────
+    # ── Internal: RESPOND ────────────────────────────────────────────────────────────────
 
     def _synthesize(self, query: str, intent: str, observation: dict) -> str:
         """Generate the final natural language answer from the observation."""
@@ -200,11 +254,22 @@ class InventoryAgent:
 
         obs_type = observation.get("type", "general")
 
+        if obs_type == "confirm_update":
+            d = observation["data"]
+            return (
+                f"Please confirm: set **{d['name']}** ({d['product_id']}) from "
+                f"{d['current_stock']} to **{d['new_stock']}** units?\n\n"
+                "Reply **yes** to apply or **no** to cancel."
+            )
+
         # For general queries (no tool data), use memory history directly
         if obs_type == "general":
             msgs = self.memory.get_messages()  # already has single system at [0]
-            answer = chat_completion(msgs)
-            if answer.strip().startswith("{"):
+            try:
+                answer = chat_completion(msgs)
+            except LLMError as exc:
+                return f"⚠️ The language model is unavailable: {exc}"
+            if is_offline(answer):
                 return "I'm a warehouse inventory assistant. I can help you check stock levels, update inventory, generate reports, or search for products. What would you like to know?"
             return answer
 
@@ -221,15 +286,22 @@ class InventoryAgent:
             {"role": "user",   "content": query},
         ]
 
-        answer = chat_completion(messages)
+        try:
+            answer = chat_completion(messages)
+        except LLMError as exc:
+            # Still show the data; just say why the answer isn't phrased by the model.
+            return (
+                _offline_answer(obs_type, observation)
+                + f"\n\n_⚠️ The language model returned an error ({exc}), so these are the raw results._"
+            )
 
-        # If LLM is offline, build answer from observation directly
-        if answer.strip().startswith("{"):
+        # If no LLM server is reachable, build the answer from the observation directly
+        if is_offline(answer):
             return _offline_answer(obs_type, observation)
 
         return answer
 
-    # ── Internal: helpers ──────────────────────────────────────────────────────
+    # ── Internal: helpers ────────────────────────────────────────────────────────────────
 
     def _semantic_search(self, query: str) -> list[dict]:
         try:
@@ -258,6 +330,23 @@ class InventoryAgent:
     def _log(self, step: str, message: str, data: dict | None = None) -> None:
         self._step_log.append({"step": step, "message": message, "data": data})
         logger.debug("[%s] %s — %s", step.upper(), message, data or "")
+
+
+# ── Confirmation parsing ───────────────────────────────────────────────────────
+
+_YES = {"yes", "y", "yeah", "yep", "confirm", "confirmed", "ok", "okay", "sure", "go ahead",
+        "do it", "proceed", "apply", "yes please", "yes, go ahead", "yes do it"}
+_NO = {"no", "n", "nope", "cancel", "stop", "abort", "don't", "dont", "no thanks", "never mind", "nevermind"}
+
+
+def _parse_confirmation(text: str) -> bool | None:
+    """True for yes, False for no, None if the message is something else."""
+    t = text.strip().lower().rstrip(".!")
+    if t in _YES:
+        return True
+    if t in _NO:
+        return False
+    return None
 
 
 # ── Observation formatter ──────────────────────────────────────────────────────
@@ -330,7 +419,11 @@ def _format_observation(obs: dict) -> str:
         d = obs.get("data", {})
         sql = obs.get("sql", "")
         results = d.get("results", [])
+        if not d.get("success", True):
+            return f"SQL: {sql}\nQuery failed: {d.get('error')}"
         lines = [f"SQL: {sql}", f"Rows returned: {d.get('row_count', 0)}"]
+        if d.get("truncated"):
+            lines.append(f"(Result capped at {d.get('row_count')} rows; more rows matched.)")
         for row in results[:10]:
             lines.append(f"  {row}")
         if len(results) > 10:
